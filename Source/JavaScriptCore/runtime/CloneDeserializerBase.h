@@ -82,7 +82,9 @@ template<typename T> inline bool readLittleEndian(std::span<const uint8_t>& span
 {
     if (span.size() < sizeof(value))
         return false;
-    value = consumeAndReinterpretCastTo<const T>(span);
+    // The writer appends bytes without padding after variable-length tags
+    // and strings. A typed load would assume alignment the stream lacks.
+    memcpySpan(asMutableByteSpan(value), consumeSpan(span, sizeof(value)));
     return true;
 }
 
@@ -163,7 +165,7 @@ protected:
     bool read(uint16_t& i) { return readLittleEndian(i); }
     bool read(uint32_t& i) { return readLittleEndian(i); }
     bool read(uint64_t& i) { return readLittleEndian(i); }
-    bool read(int32_t& i)  { return readLittleEndian(*reinterpret_cast<uint32_t*>(&i)); }
+    bool read(int32_t& i)  { return readLittleEndian(i); }
 
     bool read(double& d)
     {

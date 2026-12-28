@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ARM structured clone test</title>
+<h1>ARM structured clone</h1>
+<p id="status">Checking numeric values after variable-length strings…</p>
+<script>
+"use strict";
+const result = document.getElementById("status");
+const channel = new MessageChannel();
+channel.port1.onmessage = ({data}) => {
+    const ok = data.length === 16 && data.every(([prefix, fraction, zero, large, label], i) =>
+        prefix === "x".repeat(i) && fraction === i + 0.25 &&
+        Object.is(zero, -0) && large === 1e100 && label === "Việt");
+    document.title = result.textContent = ok ? "PASS" : "FAIL";
+    channel.port1.close();
+    channel.port2.close();
+};
+channel.port2.postMessage(Array.from({length: 16}, (_, i) =>
+    ["x".repeat(i), i + 0.25, -0, 1e100, "Việt"]));
+</script>
