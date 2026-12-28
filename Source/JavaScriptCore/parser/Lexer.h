@@ -28,6 +28,7 @@
 #include <JavaScriptCore/ParserTokens.h>
 #include <JavaScriptCore/SourceCode.h>
 #include <array>
+#include <new>
 #include <wtf/ASCIICType.h>
 #include <wtf/Markable.h>
 #include <wtf/TZoneMalloc.h>
@@ -57,6 +58,21 @@ class JSC_CACHE_LINE_ALIGNED Lexer {
     WTF_MAKE_NONCOPYABLE(Lexer);
     WTF_MAKE_TZONE_ALLOCATED_TEMPLATE(Lexer);
 public:
+#if CPU(ARM) && USE(SYSTEM_MALLOC) && !USE(TZONE_MALLOC)
+    // The fallback class-specific operator new uses malloc, which on ARMhf
+    // guarantees only 8-byte alignment. The cache-line-aligned lexer can
+    // use NEON stores that require at least 16-byte alignment.
+    void* operator new(size_t size, std::align_val_t alignment)
+    {
+        return WTF::fastAlignedMalloc(static_cast<size_t>(alignment), size);
+    }
+
+    void operator delete(void* pointer, std::align_val_t)
+    {
+        WTF::fastFree(pointer);
+    }
+#endif
+
     Lexer(VM&, JSParserBuiltinMode, JSParserScriptMode);
     ~Lexer();
 
