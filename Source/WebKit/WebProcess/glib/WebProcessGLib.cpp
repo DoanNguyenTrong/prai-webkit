@@ -52,6 +52,10 @@
 #include <WebCore/MemoryCache.h>
 #include <wtf/SetForScope.h>
 
+#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM_HEADLESS)
+#include "HeadlessRendering.h"
+#endif
+
 #if USE(WPE_RENDERER)
 #include <WebCore/PlatformDisplayLibWPE.h>
 #include <wpe/wpe.h>
@@ -247,8 +251,16 @@ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& para
     WebCore::setGStreamerOptionsFromUIProcess(WTF::move(parameters.gstreamerOptions));
 #endif
 
-    if (parameters.memoryPressureHandlerConfiguration)
-        MemoryPressureHandler::singleton().setConfiguration(WTF::move(*parameters.memoryPressureHandlerConfiguration));
+    if (parameters.memoryPressureHandlerConfiguration) {
+        auto& memoryPressureHandler = MemoryPressureHandler::singleton();
+        memoryPressureHandler.setConfiguration(WTF::move(*parameters.memoryPressureHandlerConfiguration));
+#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM_HEADLESS) && ENABLE(PERIODIC_MEMORY_MONITOR) && USE(SYSTEM_MALLOC)
+        // ARMhf uses the system allocator in production. In this configuration
+        // WebProcess skips the FastMalloc timer, even with an explicit budget.
+        if (!parameters.shouldSuppressMemoryPressureHandler && useHeadlessCPURendering())
+            memoryPressureHandler.setShouldUsePeriodicMemoryMonitor(true);
+#endif
+    }
 
 #if ENABLE(REMOTE_INSPECTOR)
     if (!parameters.inspectorServerAddress.isNull()) {

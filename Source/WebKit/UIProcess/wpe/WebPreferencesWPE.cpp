@@ -27,6 +27,7 @@
 #include "WebPreferences.h"
 
 #include "ConfigFile.h"
+#include "HeadlessRendering.h"
 
 namespace WebKit {
 
@@ -34,6 +35,17 @@ void WebPreferences::platformInitializeStore()
 {
     ConfigFile::singleton().addFeatures(m_store);
 
+#if ENABLE(WPE_PLATFORM_HEADLESS)
+    // A headless CPU-only reader can draw directly to shared memory.
+    // Avoid forcing a software GPU compositor on top of CPU rasterization.
+    if (useHeadlessCPURendering()) {
+        setHardwareAccelerationEnabled(false);
+        setAcceleratedCompositingEnabled(false);
+        setForceCompositingMode(false);
+        setThreadedScrollingEnabled(false);
+        return;
+    }
+#endif
     setAcceleratedCompositingEnabled(true);
     setForceCompositingMode(true);
     setThreadedScrollingEnabled(true);
