@@ -137,14 +137,20 @@ static constexpr bool verboseStop = false;
 
 namespace {
 
+static constexpr GrowthMode growthModeForRAM(size_t ramSize, unsigned thresholdInMB)
+{
+    // The default 16 GiB threshold overflows a 32-bit size_t in bytes.
+    // Compare whole MiB since the configured threshold is integral.
+    return ramSize / MB >= thresholdInMB ? GrowthMode::Aggressive : GrowthMode::Default;
+}
+
+static_assert(growthModeForRAM(512 * MB, 16 * 1024) == GrowthMode::Default);
+static_assert(growthModeForRAM(512 * MB - 1, 512) == GrowthMode::Default);
+static_assert(growthModeForRAM(512 * MB, 512) == GrowthMode::Aggressive);
+
 NODELETE static GrowthMode growthMode(size_t ramSize)
 {
-    // An Aggressive heap uses more memory to go faster.
-    // We do this for machines with enough RAM.
-    size_t aggressiveHeapThresholdInBytes = static_cast<size_t>(Options::aggressiveHeapThresholdInMB()) * MB;
-    if (ramSize >= aggressiveHeapThresholdInBytes)
-        return GrowthMode::Aggressive;
-    return GrowthMode::Default;
+    return growthModeForRAM(ramSize, Options::aggressiveHeapThresholdInMB());
 }
 
 static size_t minHeapSize(HeapType heapType, size_t ramSize)
