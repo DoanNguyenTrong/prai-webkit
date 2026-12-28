@@ -16,7 +16,7 @@ def elf(needed=(), imports=(), exports=()):
     """Minimal llvm-readelf output including versioned and weak symbols."""
     rows = ["Class: ELF32", "Data: 2's complement, little endian",
             "Type: DYN (Shared object file)", "Machine: ARM", "Flags: 0x5000400",
-            "Description: ARM v7", "Description: AAPCS VFP"]
+            "Description: ARM v7", "TagName: ABI_VFP_args", "Description: AAPCS VFP"]
     rows.extend(f"(NEEDED) Shared library: [{name}]" for name in needed)
     rows.extend(["Symbol table '.dynsym'", "1: 00000000 0 NOTYPE WEAK DEFAULT UND optional"])
     rows.extend(f"{i}: 00000000 0 FUNC GLOBAL DEFAULT UND {name}" for i, name in enumerate(imports, 2))
@@ -76,10 +76,17 @@ class StagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "removed_api"):
             self.verify()
 
+    def test_lld_hard_float_without_optional_attribute(self):
+        self.files[self.bundle] = self.files[self.bundle].replace(
+            "TagName: ABI_VFP_args\nDescription: AAPCS VFP\n", "")
+        self.verify()
+
     def test_reject_invalid_replacement(self):
         original = self.files[self.bundle]
         for before, after, reason in [
             ("0x5000400", "0x5000200", "ARMhf"),
+            ("AAPCS VFP", "Base AAPCS", "hard-float"),
+            ("ARM v7", "ARM v6", "hard-float"),
             ("WKBundleInitialize", "missing", "entry points"),
             (stage.ENGINE, "../" + stage.ENGINE, "flat dependency names"),
             ("Class:", "(RUNPATH) Library runpath: [build]\nClass:", "runtime path"),

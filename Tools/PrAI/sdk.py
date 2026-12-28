@@ -70,6 +70,9 @@ def stage(root, cache, lock):
                 print(f"{i}/{len(rows)} packages staged", flush=True)
     # Debian merged /usr. Relative links keep the tree relocatable.
     (root / "lib").symlink_to("usr/lib")
+    # Ninja normalizes Clang's lib/../include entries in dependency files.
+    # Resolve both forms to the same headers for incremental builds.
+    (root / "include").symlink_to("usr/include")
     for p in (root / "usr").rglob("*"):
         if p.is_symlink() and p.readlink().is_absolute():
             target = root / p.readlink().relative_to("/")

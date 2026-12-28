@@ -51,8 +51,14 @@ def inspect(path, *, replacement=False):
             or not re.search(r"Type:\s+DYN\b", text)):
         raise ValueError(f"{path.name}: expected little-endian ARMhf EABI5 ELF32")
     if replacement:
+        # LLD can retain only the attributes of the first startup object.
+        # EF_ARM_ABI_FLOAT_HARD was checked on the final ELF above. Reject
+        # an explicit incompatible ABI_VFP_args, but permit an absent tag.
+        vfp = re.findall(r"TagName: ABI_VFP_args\s+Description: ([^\n]+)", text)
         if (re.search(r"^\s*INTERP\s", text, re.MULTILINE)
-                or "Description: ARM v7\n" not in text or "Description: AAPCS VFP" not in text
+                or "Description: ARM v7\n" not in text
+                or len(vfp) != text.count("TagName: ABI_VFP_args")
+                or any(value.strip() != "AAPCS VFP" for value in vfp)
                 or not re.search(r"Type:\s+DYN \(Shared object file\)", text)):
             raise ValueError(f"{path.name}: expected ARMv7 hard-float shared library")
         if re.search(r"\((?:RPATH|RUNPATH|FILTER|AUXILIARY|AUDIT|DEPAUDIT)\)", text):
